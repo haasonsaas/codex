@@ -955,6 +955,8 @@ fn safe_args_summary(
         "counts": &action.counts,
         "mutation_classification": mutation_classification_value(mutation),
         "action_intent": action_intent_value(action_intent),
+        "destination": destination_summary(action),
+        "safe_next_action": safe_next_action(action),
         "trace_mode": config.trace_mode,
         "redaction": redaction_summary(config.redaction_mode),
         "correlation": {
@@ -1078,6 +1080,32 @@ fn action_intent_value(intent: NativeActionIntent) -> Value {
     })
 }
 
+fn destination_summary(action: &NativeActionSummary) -> Value {
+    json!({
+        "network_access_requested": action.counts.requested_network_access,
+        "destination_ref": "omitted",
+        "proof_status": if action.counts.requested_network_access == Some(true) {
+            "requested_unverified"
+        } else {
+            "not_observed"
+        },
+    })
+}
+
+fn safe_next_action(action: &NativeActionSummary) -> &'static str {
+    let status = action.status.as_deref().unwrap_or_default().to_lowercase();
+    if status.contains("denied") || status.contains("declined") {
+        return "do_not_execute_denied_action";
+    }
+    if action.kind == "approval_request" {
+        return "authorized_reviewer_decide_pending_approval";
+    }
+    if mutation_classification(action).coverage == "partial" {
+        return "recover_or_attach_missing_platform_evidence";
+    }
+    "retain_for_audit_or_join_platform_evidence"
+}
+
 fn action_kind(action: &NativeActionSummary) -> &'static str {
     match action.kind {
         "model_usage" => "usage",
@@ -1116,7 +1144,7 @@ fn contract_status(event_type: &str, action: &NativeActionSummary) -> &'static s
         return "failed";
     }
     let status = action.status.as_deref().unwrap_or_default().to_lowercase();
-    if status.contains("denied") {
+    if status.contains("denied") || status.contains("declined") {
         "denied"
     } else if status.contains("failed") || status.contains("error") {
         "failed"
@@ -1436,8 +1464,11 @@ mod tests {
     use codex_app_server_protocol::CommandExecutionSource;
     use codex_app_server_protocol::CommandExecutionStatus;
     use codex_app_server_protocol::DynamicToolCallStatus;
+    use codex_app_server_protocol::FileUpdateChange;
     use codex_app_server_protocol::McpToolCallResult;
     use codex_app_server_protocol::McpToolCallStatus;
+    use codex_app_server_protocol::PatchApplyStatus;
+    use codex_app_server_protocol::PatchChangeKind;
     use codex_app_server_protocol::RequestId;
     use codex_app_server_protocol::ServerRequestPayload;
     use codex_app_server_protocol::ThreadModelUsageMetadata;
@@ -2175,6 +2206,110 @@ mod tests {
         assert!(!payload.contains("RAW_COMMAND"));
         assert!(!payload.contains("SECRET_TOKEN_VALUE"));
         assert!(!payload.contains("EVALOPS_TOKEN"));
+        assert!(!payload.contains("meter_usage_ref"));
+        assert!(!payload.contains("total_cost_usd"));
+    }
+
+    #[test]
+    fn evalops_security_engineer_primitives_cover_denied_actions_and_cost_envelope() {
+        let denied_file_change = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 220,
+                    item: ThreadItem::FileChange {
+                        id: "item-denied".to_string(),
+                        changes: vec![FileUpdateChange {
+                            path: "src/main.rs".to_string(),
+                            kind: PatchChangeKind::Update { move_path: None },
+                            diff: "RAW_DIFF".to_string(),
+                        }],
+                        status: PatchApplyStatus::Declined,
+                    },
+                },
+            ),
+        )
+        .expect("denied file change event");
+        let model_usage = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ThreadTokenUsageUpdated(ThreadTokenUsageUpdatedNotification {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                token_usage: ThreadTokenUsage {
+                    total: token_usage_breakdown(42),
+                    last: token_usage_breakdown(8),
+                    model_context_window: Some(4096),
+                    model_usage: Some(ThreadModelUsageMetadata {
+                        response_id: "resp_cost_correlation".to_string(),
+                        request_id: Some("req_cost_correlation".to_string()),
+                    }),
+                },
+            }),
+        )
+        .expect("cost envelope event");
+
+        assert_eq!(denied_file_change.action.action_kind, "file_change");
+        assert_eq!(denied_file_change.action.status, "denied");
+        assert_eq!(denied_file_change.action.mutates_resource, Some(true));
+        assert_eq!(
+            denied_file_change.action.safe_args_summary["safe_next_action"],
+            "do_not_execute_denied_action"
+        );
+        assert_eq!(
+            denied_file_change.action.safe_args_summary["destination"]["destination_ref"],
+            "omitted"
+        );
+        assert_eq!(
+            denied_file_change.action.safe_args_summary["destination"]["proof_status"],
+            "not_observed"
+        );
+        assert_eq!(
+            denied_file_change.action.safe_args_summary["counts"]["file_change_count"],
+            1
+        );
+        assert_eq!(
+            denied_file_change.credential_assumption.proof_status,
+            "missing"
+        );
+        assert!(
+            denied_file_change
+                .evidence
+                .missing_evidence
+                .iter()
+                .any(|missing| missing.code == "credential_assumption.unproven")
+        );
+
+        assert_eq!(model_usage.event_type, "model.usage");
+        assert_eq!(model_usage.action.action_kind, "usage");
+        assert_eq!(
+            model_usage.action.safe_args_summary["correlation"]["response_id"],
+            "resp_cost_correlation"
+        );
+        assert_eq!(
+            model_usage.action.safe_args_summary["correlation"]["request_id"],
+            "req_cost_correlation"
+        );
+        assert_eq!(
+            model_usage.action.safe_args_summary["correlation"]["cost_proof"],
+            "missing_provider_meter_reconciliation"
+        );
+        assert_eq!(
+            model_usage
+                .model_usage
+                .as_ref()
+                .map(|usage| usage.input_tokens),
+            Some(21)
+        );
+        assert_eq!(
+            model_usage.action.safe_args_summary["redaction"]["provider_raw_response"],
+            "omitted"
+        );
+
+        let payload =
+            serde_json::to_string(&vec![denied_file_change, model_usage]).expect("serialize");
+        assert!(!payload.contains("RAW_DIFF"));
         assert!(!payload.contains("meter_usage_ref"));
         assert!(!payload.contains("total_cost_usd"));
     }
