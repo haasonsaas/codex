@@ -3570,6 +3570,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_handle_token_count_event_with_response_id_only_model_usage() -> Result<()> {
+        let conversation_id = ThreadId::new();
+        let turn_id = "turn-response-id-only-model-usage".to_string();
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing,
+            vec![ConnectionId(1)],
+            ThreadId::new(),
+        );
+
+        handle_token_count_event(
+            conversation_id,
+            turn_id.clone(),
+            TokenCountEvent {
+                info: Some(TokenUsageInfo {
+                    total_token_usage: TokenUsage {
+                        input_tokens: 11,
+                        cached_input_tokens: 2,
+                        output_tokens: 7,
+                        reasoning_output_tokens: 3,
+                        total_tokens: 21,
+                    },
+                    last_token_usage: TokenUsage {
+                        input_tokens: 11,
+                        cached_input_tokens: 2,
+                        output_tokens: 7,
+                        reasoning_output_tokens: 3,
+                        total_tokens: 21,
+                    },
+                    model_context_window: Some(4096),
+                }),
+                rate_limits: None,
+                model_usage: Some(codex_protocol::protocol::ModelUsageMetadata {
+                    response_id: "resp_without_request_id".to_string(),
+                    request_id: None,
+                }),
+            },
+            &outgoing,
+        )
+        .await;
+
+        let message = recv_broadcast_message(&mut rx).await?;
+        match message {
+            OutgoingMessage::AppServerNotification(
+                ServerNotification::ThreadTokenUsageUpdated(payload),
+            ) => {
+                assert_eq!(payload.thread_id, conversation_id.to_string());
+                assert_eq!(payload.turn_id, turn_id);
+                assert_eq!(payload.token_usage.total.total_tokens, 21);
+                assert_eq!(
+                    payload.token_usage.model_usage.as_ref().map(|metadata| (
+                        metadata.response_id.as_str(),
+                        metadata.request_id.as_deref(),
+                    )),
+                    Some(("resp_without_request_id", None))
+                );
+            }
+            other => bail!("unexpected notification: {other:?}"),
+        }
+
+        assert!(rx.try_recv().is_err(), "no extra messages expected");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_handle_token_count_event_emits_usage_and_rate_limits() -> Result<()> {
         let conversation_id = ThreadId::new();
         let turn_id = "turn-123".to_string();

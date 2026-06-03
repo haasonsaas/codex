@@ -2075,13 +2075,10 @@ async fn try_run_sampling_request(
                 if let Some(false) = end_turn {
                     needs_follow_up = true;
                 }
-                completed_model_usage =
-                    upstream_request_id
-                        .clone()
-                        .map(|request_id| ModelUsageMetadata {
-                            response_id: response_id.clone(),
-                            request_id: Some(request_id),
-                        });
+                completed_model_usage = Some(ModelUsageMetadata {
+                    response_id: response_id.clone(),
+                    request_id: upstream_request_id.clone(),
+                });
                 completed_response_id = Some(response_id);
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
