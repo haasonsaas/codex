@@ -1998,6 +1998,8 @@ impl TokenUsageInfo {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct ModelUsageMetadata {
+    /// Provider response id for correlating local token usage with a concrete model response.
+    /// This is not billing or cost proof; those require provider, gateway, or meter reconciliation.
     pub response_id: String,
     /// Server-assigned provider request id, when the upstream returns one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

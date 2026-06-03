@@ -2622,7 +2622,7 @@ async fn token_count_includes_rate_limits_snapshot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn token_count_includes_response_id_without_upstream_request_id() {
+async fn token_count_includes_response_id_correlation_without_upstream_request_id() {
     skip_if_no_network!();
     let server = MockServer::start().await;
 
@@ -2669,10 +2669,12 @@ async fn token_count_includes_response_id_without_upstream_request_id() {
     let model_usage = payload
         .model_usage
         .as_ref()
-        .expect("model usage metadata should include response id without an upstream request id");
+        .expect("correlation metadata should include response id without an upstream request id");
     assert_eq!(model_usage.response_id, "resp_without_request_id");
     assert_eq!(model_usage.request_id, None);
 
+    // Response id is correlation metadata only. Billing/cost authority requires
+    // provider, gateway, or meter reconciliation outside Codex.
     let payload_json = serde_json::to_value(&payload).unwrap();
     pretty_assertions::assert_eq!(
         payload_json.get("model_usage"),
