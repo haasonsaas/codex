@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ const EVALOPS_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct EvalopsSink {
     config: EvalopsConfig,
     sender: Arc<dyn EvalopsEventSender>,
+    resolver: Arc<dyn EvalopsEndpointResolver>,
     env_var: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
 }
 
@@ -50,6 +52,15 @@ pub(crate) trait EvalopsEventSender: Send + Sync {
     ) -> Result<(), EvalopsSendError>;
 }
 
+#[async_trait]
+pub(crate) trait EvalopsEndpointResolver: Send + Sync {
+    async fn resolve_endpoint_ips(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<IpAddr>, EvalopsEndpointError>;
+}
+
 #[derive(Debug)]
 pub(crate) enum EvalopsSendError {
     Request(String),
@@ -63,6 +74,7 @@ pub(crate) enum EvalopsEndpointError {
     Localhost,
     PrivateAddress,
     PrivateLink,
+    ResolutionFailed,
 }
 
 impl std::fmt::Display for EvalopsSendError {
@@ -82,6 +94,7 @@ impl std::fmt::Display for EvalopsEndpointError {
             Self::Localhost => "localhost endpoints are disabled",
             Self::PrivateAddress => "private network endpoints are disabled",
             Self::PrivateLink => "private-link endpoints are disabled",
+            Self::ResolutionFailed => "endpoint host resolution failed",
         };
         f.write_str(reason)
     }
@@ -92,6 +105,7 @@ impl EvalopsSink {
         Self {
             config: config.clone(),
             sender: Arc::new(ReqwestEvalopsEventSender::default()),
+            resolver: Arc::new(SystemEvalopsEndpointResolver),
             env_var: Arc::new(|name| std::env::var(name).ok()),
         }
     }
@@ -100,6 +114,7 @@ impl EvalopsSink {
         Self {
             config: EvalopsConfig::default(),
             sender: Arc::new(ReqwestEvalopsEventSender::default()),
+            resolver: Arc::new(SystemEvalopsEndpointResolver),
             env_var: Arc::new(|name| std::env::var(name).ok()),
         }
     }
@@ -126,7 +141,7 @@ impl EvalopsSink {
         let Some(endpoint) = self.configured_endpoint() else {
             return EvalopsEmitResult::Disabled;
         };
-        if let Err(err) = validate_evalops_endpoint(&endpoint) {
+        if let Err(err) = self.validate_endpoint(&endpoint).await {
             tracing::warn!("evalops native event endpoint rejected: {err}");
             return EvalopsEmitResult::UnsafeEndpoint;
         }
@@ -173,12 +188,29 @@ impl EvalopsSink {
     fn configured_token_env(&self) -> Option<String> {
         self.config.token_env.as_deref().and_then(non_empty_trimmed)
     }
+
+    async fn validate_endpoint(&self, endpoint: &str) -> Result<(), EvalopsEndpointError> {
+        let endpoint = parse_evalops_endpoint(endpoint)?;
+        if endpoint.host_ip.is_some() {
+            return Ok(());
+        }
+        let resolved_ips = self
+            .resolver
+            .resolve_endpoint_ips(&endpoint.host, endpoint.port)
+            .await?;
+        if resolved_ips.is_empty() || resolved_ips.iter().any(|ip| ip_is_private_or_local(*ip)) {
+            return Err(EvalopsEndpointError::PrivateAddress);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct ReqwestEvalopsEventSender {
     client: Option<reqwest::Client>,
 }
+
+struct SystemEvalopsEndpointResolver;
 
 #[async_trait]
 impl EvalopsEventSender for ReqwestEvalopsEventSender {
@@ -207,6 +239,20 @@ impl EvalopsEventSender for ReqwestEvalopsEventSender {
         } else {
             Err(EvalopsSendError::Status(response.status().as_u16()))
         }
+    }
+}
+
+#[async_trait]
+impl EvalopsEndpointResolver for SystemEvalopsEndpointResolver {
+    async fn resolve_endpoint_ips(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<IpAddr>, EvalopsEndpointError> {
+        let addrs = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| EvalopsEndpointError::ResolutionFailed)?;
+        Ok(addrs.map(|addr| addr.ip()).collect())
     }
 }
 
@@ -390,6 +436,10 @@ pub(crate) struct NativeActionSummary {
 #[serde(rename_all = "snake_case")]
 pub(crate) struct NativeActionCounts {
     pub(crate) command_action_count: Option<u64>,
+    pub(crate) command_read_count: Option<u64>,
+    pub(crate) command_list_files_count: Option<u64>,
+    pub(crate) command_search_count: Option<u64>,
+    pub(crate) command_unknown_count: Option<u64>,
     pub(crate) file_change_count: Option<u64>,
     pub(crate) mcp_result_content_count: Option<u64>,
     pub(crate) mcp_structured_content_present: Option<bool>,
@@ -441,17 +491,17 @@ pub(crate) fn native_event_from_server_request(
                     error_present: None,
                     duration_ms: None,
                     counts: NativeActionCounts {
-                        command_action_count: params
-                            .command_actions
-                            .as_ref()
-                            .map(|actions| usize_to_u64(actions.len())),
                         available_decision_count: params
                             .available_decisions
                             .as_ref()
                             .map(|decisions| usize_to_u64(decisions.len())),
                         requested_additional_permissions: Some(requested_additional_permissions),
                         requested_network_access: Some(requested_network_access),
-                        ..Default::default()
+                        ..params
+                            .command_actions
+                            .as_ref()
+                            .map(|actions| command_action_counts(actions))
+                            .unwrap_or_default()
                     },
                 }),
                 None,
@@ -595,10 +645,7 @@ fn tool_completed_event(
                 status: Some(format!("{status:?}")),
                 error_present: Some(exit_code.is_some_and(|code| code != 0)),
                 duration_ms: duration_ms.and_then(i64_to_u64),
-                counts: NativeActionCounts {
-                    command_action_count: Some(command_action_count(command_actions)),
-                    ..Default::default()
-                },
+                counts: command_action_counts(command_actions),
             },
         ),
         ThreadItem::FileChange {
@@ -742,9 +789,15 @@ fn base_event(
 ) -> NativeAgentEventV1 {
     let observed_at = now_rfc3339();
     let action_summary = action.unwrap_or_else(|| default_action_summary(event_type));
+    let mutation = mutation_classification(&action_summary);
     let native_action_correlation_id = native_action_correlation_id(&correlation, event_type);
-    let safe_args_summary =
-        safe_args_summary(config, &correlation, &action_summary, model_usage.as_ref());
+    let safe_args_summary = safe_args_summary(
+        config,
+        &correlation,
+        &action_summary,
+        mutation,
+        model_usage.as_ref(),
+    );
     let safe_args_hash = safe_hash(&safe_args_summary);
     let source_event_ref =
         source_event_ref(event_type, &native_action_correlation_id, &safe_args_hash);
@@ -796,7 +849,7 @@ fn base_event(
             tool_call_id: correlation.item_id.clone(),
             action_kind: action_kind(&action_summary),
             tool_name: action_summary.name.clone(),
-            mutates_resource: mutates_resource(&action_summary),
+            mutates_resource: mutation.mutates_resource,
             resource_refs: Vec::new(),
             safe_args_summary,
             safe_args_hash,
@@ -875,6 +928,7 @@ fn safe_args_summary(
     config: &EvalopsConfig,
     correlation: &NativeCorrelation,
     action: &NativeActionSummary,
+    mutation: MutationClassification,
     model_usage: Option<&NativeModelUsage>,
 ) -> Value {
     json!({
@@ -883,6 +937,7 @@ fn safe_args_summary(
         "error_present": action.error_present,
         "duration_ms": action.duration_ms,
         "counts": &action.counts,
+        "mutation_classification": mutation_classification_value(mutation),
         "trace_mode": config.trace_mode,
         "redaction": redaction_summary(config.redaction_mode),
         "correlation": {
@@ -979,14 +1034,6 @@ fn contract_status(event_type: &str, action: &NativeActionSummary) -> &'static s
     }
 }
 
-fn mutates_resource(action: &NativeActionSummary) -> Option<bool> {
-    if action.name.as_deref() == Some("apply_patch") {
-        Some(true)
-    } else {
-        None
-    }
-}
-
 fn policy_summary(correlation: &NativeCorrelation, event_type: &str) -> Option<NativePolicy> {
     (event_type == "approval.requested").then(|| NativePolicy {
         policy_decision_ref: correlation
@@ -1019,8 +1066,227 @@ fn missing_evidence() -> Vec<NativeMissingEvidence> {
     ]
 }
 
-fn command_action_count(command_actions: &[CommandAction]) -> u64 {
-    usize_to_u64(command_actions.len())
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+struct ParsedEvalopsEndpoint {
+    host: String,
+    host_ip: Option<IpAddr>,
+    port: u16,
+}
+
+fn parse_evalops_endpoint(endpoint: &str) -> Result<ParsedEvalopsEndpoint, EvalopsEndpointError> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| EvalopsEndpointError::Invalid)?;
+    if url.scheme() != "https" {
+        return Err(EvalopsEndpointError::NonHttps);
+    }
+    let host = url.host_str().ok_or(EvalopsEndpointError::Invalid)?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return Err(EvalopsEndpointError::Localhost);
+    }
+    if host_lower.contains("privatelink")
+        || host_lower.contains(".vpce.")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".local")
+    {
+        return Err(EvalopsEndpointError::PrivateLink);
+    }
+    let host_ip = host.parse::<IpAddr>().ok();
+    if host_ip.is_some_and(ip_is_private_or_local) {
+        return Err(EvalopsEndpointError::PrivateAddress);
+    }
+    Ok(ParsedEvalopsEndpoint {
+        host: host.to_string(),
+        host_ip,
+        port: url.port_or_known_default().unwrap_or(443),
+    })
+}
+
+fn ip_is_private_or_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+        }
+    }
+}
+
+fn validate_evalops_endpoint_static(endpoint: &str) -> Result<(), EvalopsEndpointError> {
+    parse_evalops_endpoint(endpoint).map(|_| ())
+}
+
+#[allow(dead_code)]
+fn command_action_counts(command_actions: &[CommandAction]) -> NativeActionCounts {
+    let mut counts = NativeActionCounts {
+        command_action_count: Some(usize_to_u64(command_actions.len())),
+        command_read_count: Some(0),
+        command_list_files_count: Some(0),
+        command_search_count: Some(0),
+        command_unknown_count: Some(0),
+        ..Default::default()
+    };
+    for action in command_actions {
+        match action {
+            CommandAction::Read { .. } => {
+                counts.command_read_count = counts.command_read_count.map(|n| n + 1);
+            }
+            CommandAction::ListFiles { .. } => {
+                counts.command_list_files_count = counts.command_list_files_count.map(|n| n + 1);
+            }
+            CommandAction::Search { .. } => {
+                counts.command_search_count = counts.command_search_count.map(|n| n + 1);
+            }
+            CommandAction::Unknown { .. } => {
+                counts.command_unknown_count = counts.command_unknown_count.map(|n| n + 1);
+            }
+        }
+    }
+    counts
+}
+
+fn command_actions_are_read_only(counts: &NativeActionCounts) -> bool {
+    counts.command_action_count.unwrap_or(0) > 0 && counts.command_unknown_count.unwrap_or(0) == 0
+}
+
+fn command_actions_are_unknown(counts: &NativeActionCounts) -> bool {
+    counts.command_unknown_count.unwrap_or(0) > 0 || counts.command_action_count.unwrap_or(0) == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MutationClassification {
+    mutates_resource: Option<bool>,
+    coverage: &'static str,
+    basis: &'static str,
+}
+
+fn mutation_classification(action: &NativeActionSummary) -> MutationClassification {
+    if action.name.as_deref() == Some("apply_patch") {
+        return MutationClassification {
+            mutates_resource: Some(true),
+            coverage: "classified",
+            basis: "codex_file_change_event",
+        };
+    }
+    if action
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("command_execution."))
+    {
+        if command_actions_are_read_only(&action.counts) {
+            return MutationClassification {
+                mutates_resource: Some(false),
+                coverage: "classified",
+                basis: "codex_parsed_readonly_command_actions",
+            };
+        }
+        if command_actions_are_unknown(&action.counts) {
+            return MutationClassification {
+                mutates_resource: None,
+                coverage: "partial",
+                basis: "codex_command_actions_unknown_raw_command_withheld",
+            };
+        }
+    }
+    if let Some(name) = action.name.as_deref() {
+        if safe_tool_name_looks_mutating(name) {
+            return MutationClassification {
+                mutates_resource: Some(true),
+                coverage: "heuristic",
+                basis: "safe_tool_name_mutating_verb",
+            };
+        }
+        if safe_tool_name_looks_read_only(name) {
+            return MutationClassification {
+                mutates_resource: Some(false),
+                coverage: "heuristic",
+                basis: "safe_tool_name_readonly_verb",
+            };
+        }
+    }
+    MutationClassification {
+        mutates_resource: None,
+        coverage: "partial",
+        basis: "tool_surface_not_fully_classified",
+    }
+}
+
+fn safe_tool_name_looks_mutating(name: &str) -> bool {
+    tool_name_tokens(name).iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "apply"
+                | "approve"
+                | "click"
+                | "commit"
+                | "create"
+                | "delete"
+                | "deploy"
+                | "edit"
+                | "execute"
+                | "exec"
+                | "install"
+                | "merge"
+                | "patch"
+                | "post"
+                | "push"
+                | "put"
+                | "remove"
+                | "run"
+                | "send"
+                | "spawnagent"
+                | "submit"
+                | "type"
+                | "update"
+                | "upload"
+                | "write"
+        )
+    })
+}
+
+fn safe_tool_name_looks_read_only(name: &str) -> bool {
+    tool_name_tokens(name).iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "cat"
+                | "fetch"
+                | "find"
+                | "get"
+                | "grep"
+                | "inspect"
+                | "list"
+                | "lookup"
+                | "query"
+                | "read"
+                | "search"
+                | "show"
+                | "status"
+                | "view"
+        )
+    })
+}
+
+fn tool_name_tokens(name: &str) -> Vec<String> {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn mutation_classification_value(classification: MutationClassification) -> Value {
+    json!({
+        "mutates_resource": classification.mutates_resource,
+        "coverage": classification.coverage,
+        "basis": classification.basis,
+    })
 }
 
 fn dynamic_output_counts(items: &[DynamicToolCallOutputContentItem]) -> NativeActionCounts {
@@ -1042,52 +1308,6 @@ fn dynamic_output_counts(items: &[DynamicToolCallOutputContentItem]) -> NativeAc
         }
     }
     counts
-}
-
-fn non_empty_trimmed(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn validate_evalops_endpoint(endpoint: &str) -> Result<(), EvalopsEndpointError> {
-    let url = reqwest::Url::parse(endpoint).map_err(|_| EvalopsEndpointError::Invalid)?;
-    if url.scheme() != "https" {
-        return Err(EvalopsEndpointError::NonHttps);
-    }
-    let host = url.host_str().ok_or(EvalopsEndpointError::Invalid)?;
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
-        return Err(EvalopsEndpointError::Localhost);
-    }
-    if host_lower.contains("privatelink")
-        || host_lower.contains(".vpce.")
-        || host_lower.ends_with(".internal")
-        || host_lower.ends_with(".local")
-    {
-        return Err(EvalopsEndpointError::PrivateLink);
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(ip)
-                if ip.is_private()
-                    || ip.is_loopback()
-                    || ip.is_link_local()
-                    || ip.is_unspecified() =>
-            {
-                return Err(EvalopsEndpointError::PrivateAddress);
-            }
-            std::net::IpAddr::V6(ip)
-                if ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local() =>
-            {
-                return Err(EvalopsEndpointError::PrivateAddress);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn usize_to_u64(value: usize) -> u64 {
@@ -1120,6 +1340,7 @@ mod tests {
     use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
     use codex_app_server_protocol::CommandExecutionSource;
     use codex_app_server_protocol::CommandExecutionStatus;
+    use codex_app_server_protocol::DynamicToolCallStatus;
     use codex_app_server_protocol::McpToolCallResult;
     use codex_app_server_protocol::McpToolCallStatus;
     use codex_app_server_protocol::RequestId;
@@ -1136,6 +1357,10 @@ mod tests {
     #[derive(Default)]
     struct MockEvalopsSender {
         sends: Mutex<Vec<MockSend>>,
+    }
+
+    struct MockEvalopsResolver {
+        ips: Vec<IpAddr>,
     }
 
     struct MockSend {
@@ -1161,6 +1386,17 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl EvalopsEndpointResolver for MockEvalopsResolver {
+        async fn resolve_endpoint_ips(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Vec<IpAddr>, EvalopsEndpointError> {
+            Ok(self.ips.clone())
+        }
+    }
+
     fn configured_evalops() -> EvalopsConfig {
         EvalopsConfig {
             endpoint: Some("https://evalops.example/native".to_string()),
@@ -1175,9 +1411,26 @@ mod tests {
         sender: Arc<MockEvalopsSender>,
         env_var: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> EvalopsSink {
+        sink_with_mock_resolver(
+            config,
+            sender,
+            Arc::new(MockEvalopsResolver {
+                ips: vec!["93.184.216.34".parse().expect("public test ip")],
+            }),
+            env_var,
+        )
+    }
+
+    fn sink_with_mock_resolver(
+        config: EvalopsConfig,
+        sender: Arc<MockEvalopsSender>,
+        resolver: Arc<dyn EvalopsEndpointResolver>,
+        env_var: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> EvalopsSink {
         EvalopsSink {
             config,
             sender,
+            resolver,
             env_var: Arc::new(env_var),
         }
     }
@@ -1286,13 +1539,42 @@ mod tests {
         assert_eq!(env_reads.load(Ordering::SeqCst), 0);
         assert!(sender.sends.lock().expect("mock sends lock").is_empty());
         assert_eq!(
-            validate_evalops_endpoint("https://127.0.0.1/native"),
+            validate_evalops_endpoint_static("https://127.0.0.1/native"),
             Err(EvalopsEndpointError::PrivateAddress)
         );
         assert_eq!(
-            validate_evalops_endpoint("https://collector.privatelink.example/native"),
+            validate_evalops_endpoint_static("https://collector.privatelink.example/native"),
             Err(EvalopsEndpointError::PrivateLink)
         );
+    }
+
+    #[tokio::test]
+    async fn evalops_sink_rejects_public_hostname_that_resolves_private_before_token_env_lookup() {
+        let sender = Arc::new(MockEvalopsSender::default());
+        let env_reads = Arc::new(AtomicUsize::new(0));
+        let env_reads_for_sink = Arc::clone(&env_reads);
+        let sink = sink_with_mock_resolver(
+            EvalopsConfig {
+                endpoint: Some("https://collector.example/native".to_string()),
+                token_env: Some("EVALOPS_TOKEN".to_string()),
+                trace_mode: EvalopsTraceMode::McpEvents,
+                redaction_mode: EvalopsRedactionMode::Safe,
+            },
+            Arc::clone(&sender),
+            Arc::new(MockEvalopsResolver {
+                ips: vec!["10.0.0.7".parse().expect("private test ip")],
+            }),
+            move |_| {
+                env_reads_for_sink.fetch_add(1, Ordering::SeqCst);
+                Some("secret-token".to_string())
+            },
+        );
+
+        let result = sink.emit(sample_event()).await;
+
+        assert_eq!(result, EvalopsEmitResult::UnsafeEndpoint);
+        assert_eq!(env_reads.load(Ordering::SeqCst), 0);
+        assert!(sender.sends.lock().expect("mock sends lock").is_empty());
     }
 
     #[test]
@@ -1357,6 +1639,149 @@ mod tests {
         assert!(payload.contains("\"tool_arguments\":\"omitted\""));
         assert!(payload.contains("\"tool_outputs\":\"omitted\""));
         assert!(payload.contains("\"raw_response_items\":\"omitted\""));
+    }
+
+    #[test]
+    fn evalops_mutation_classification_uses_safe_counts_and_marks_partial_coverage() {
+        let read_only_command = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 200,
+                    item: ThreadItem::CommandExecution {
+                        id: "item-read".to_string(),
+                        command: "cat RAW_COMMAND".to_string(),
+                        cwd: codex_utils_absolute_path::AbsolutePathBuf::try_from("/tmp").unwrap(),
+                        process_id: None,
+                        source: CommandExecutionSource::Agent,
+                        status: CommandExecutionStatus::Completed,
+                        command_actions: vec![CommandAction::Read {
+                            command: "cat RAW_COMMAND".to_string(),
+                            name: "cat".to_string(),
+                            path: codex_utils_absolute_path::AbsolutePathBuf::try_from(
+                                "/tmp/file.txt",
+                            )
+                            .unwrap(),
+                        }],
+                        aggregated_output: Some("RAW_OUTPUT".to_string()),
+                        exit_code: Some(0),
+                        duration_ms: Some(10),
+                    },
+                },
+            ),
+        )
+        .expect("read-only command event");
+        let unknown_command = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 201,
+                    item: ThreadItem::CommandExecution {
+                        id: "item-unknown".to_string(),
+                        command: "rm RAW_COMMAND".to_string(),
+                        cwd: codex_utils_absolute_path::AbsolutePathBuf::try_from("/tmp").unwrap(),
+                        process_id: None,
+                        source: CommandExecutionSource::Agent,
+                        status: CommandExecutionStatus::Completed,
+                        command_actions: vec![CommandAction::Unknown {
+                            command: "rm RAW_COMMAND".to_string(),
+                        }],
+                        aggregated_output: Some("RAW_OUTPUT".to_string()),
+                        exit_code: Some(0),
+                        duration_ms: Some(11),
+                    },
+                },
+            ),
+        )
+        .expect("unknown command event");
+        let github_create_pr = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 202,
+                    item: ThreadItem::McpToolCall {
+                        id: "item-mcp".to_string(),
+                        server: "github".to_string(),
+                        tool: "create_pull_request".to_string(),
+                        status: McpToolCallStatus::Completed,
+                        arguments: json!({"title": "RAW_TOOL_ARG"}),
+                        mcp_app_resource_uri: None,
+                        plugin_id: None,
+                        result: None,
+                        error: None,
+                        duration_ms: Some(12),
+                    },
+                },
+            ),
+        )
+        .expect("github mcp event");
+        let browser_click = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 203,
+                    item: ThreadItem::DynamicToolCall {
+                        id: "item-browser".to_string(),
+                        namespace: Some("browser".to_string()),
+                        tool: "click".to_string(),
+                        arguments: json!({"selector": "RAW_TOOL_ARG"}),
+                        status: DynamicToolCallStatus::Completed,
+                        content_items: None,
+                        success: Some(true),
+                        duration_ms: Some(13),
+                    },
+                },
+            ),
+        )
+        .expect("browser dynamic event");
+
+        assert_eq!(read_only_command.action.mutates_resource, Some(false));
+        assert_eq!(
+            read_only_command.action.safe_args_summary["mutation_classification"]["coverage"],
+            "classified"
+        );
+        assert_eq!(
+            read_only_command.action.safe_args_summary["counts"]["command_read_count"],
+            1
+        );
+        assert_eq!(unknown_command.action.mutates_resource, None);
+        assert_eq!(
+            unknown_command.action.safe_args_summary["mutation_classification"]["coverage"],
+            "partial"
+        );
+        assert_eq!(
+            unknown_command.action.safe_args_summary["mutation_classification"]["basis"],
+            "codex_command_actions_unknown_raw_command_withheld"
+        );
+        assert_eq!(github_create_pr.action.mutates_resource, Some(true));
+        assert_eq!(
+            github_create_pr.action.safe_args_summary["mutation_classification"]["coverage"],
+            "heuristic"
+        );
+        assert_eq!(browser_click.action.mutates_resource, Some(true));
+        assert_eq!(
+            browser_click.action.safe_args_summary["mutation_classification"]["basis"],
+            "safe_tool_name_mutating_verb"
+        );
+
+        let payload = serde_json::to_string(&vec![
+            read_only_command,
+            unknown_command,
+            github_create_pr,
+            browser_click,
+        ])
+        .expect("serialize classified events");
+        assert!(!payload.contains("RAW_COMMAND"));
+        assert!(!payload.contains("RAW_OUTPUT"));
+        assert!(!payload.contains("RAW_TOOL_ARG"));
     }
 
     #[test]
