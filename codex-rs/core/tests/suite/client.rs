@@ -2622,7 +2622,7 @@ async fn token_count_includes_rate_limits_snapshot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn token_count_omits_model_usage_without_upstream_request_id() {
+async fn token_count_includes_response_id_without_upstream_request_id() {
     skip_if_no_network!();
     let server = MockServer::start().await;
 
@@ -2666,11 +2666,19 @@ async fn token_count_omits_model_usage_without_upstream_request_id() {
         unreachable!();
     };
 
-    assert_eq!(payload.model_usage, None);
+    let model_usage = payload
+        .model_usage
+        .as_ref()
+        .expect("model usage metadata should include response id without an upstream request id");
+    assert_eq!(model_usage.response_id, "resp_without_request_id");
+    assert_eq!(model_usage.request_id, None);
+
     let payload_json = serde_json::to_value(&payload).unwrap();
-    assert!(
-        payload_json.get("model_usage").is_none(),
-        "model usage metadata should be omitted when the upstream request id is absent"
+    pretty_assertions::assert_eq!(
+        payload_json.get("model_usage"),
+        Some(&json!({
+            "response_id": "resp_without_request_id"
+        }))
     );
 
     wait_for_event(&codex, |msg| matches!(msg, EventMsg::TurnComplete(_))).await;
