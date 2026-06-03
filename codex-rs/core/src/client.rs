@@ -1781,6 +1781,7 @@ where
     let (tx_last_response, rx_last_response) = oneshot::channel::<LastResponse>();
     let consumer_dropped = CancellationToken::new();
     let consumer_dropped_for_stream = consumer_dropped.clone();
+    let response_stream_upstream_request_id = upstream_request_id.clone();
 
     tokio::spawn(async move {
         let mut logged_error = false;
@@ -1905,6 +1906,7 @@ where
     (
         ResponseStream {
             rx_event,
+            upstream_request_id: response_stream_upstream_request_id,
             consumer_dropped: consumer_dropped_for_stream,
         },
         rx_last_response,

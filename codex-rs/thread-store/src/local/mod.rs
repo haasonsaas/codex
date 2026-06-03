@@ -492,6 +492,7 @@ mod tests {
                 codex_protocol::protocol::TokenCountEvent {
                     info: None,
                     rate_limits: None,
+                    model_usage: None,
                 },
             ))])
             .await

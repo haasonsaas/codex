@@ -4273,6 +4273,23 @@
         }
       ]
     },
+    "ThreadModelUsageMetadata": {
+      "properties": {
+        "requestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "responseId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "responseId"
+      ],
+      "type": "object"
+    },
     "ThreadNameUpdatedNotification": {
       "properties": {
         "threadId": {
@@ -4687,6 +4704,16 @@
           "type": [
             "integer",
             "null"
+          ]
+        },
+        "modelUsage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadModelUsageMetadata"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total": {

@@ -553,6 +553,7 @@ mod tests {
         drop(tx_event);
         ResponseStream {
             rx_event,
+            upstream_request_id: None,
             consumer_dropped: CancellationToken::new(),
         }
     }
