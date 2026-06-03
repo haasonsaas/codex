@@ -55,6 +55,7 @@ use crate::config_manager::ConfigManager;
 use crate::error_code::OVERLOADED_ERROR_CODE;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
+use crate::evalops::EvalopsSink;
 use crate::message_processor::ConnectionSessionState;
 use crate::message_processor::MessageProcessor;
 use crate::message_processor::MessageProcessorArgs;
@@ -382,9 +383,11 @@ async fn start_uninitialized(args: InProcessStartArgs) -> IoResult<InProcessClie
                 .await;
         let analytics_events_client =
             analytics_events_client_from_config(Arc::clone(&auth_manager), args.config.as_ref());
-        let outgoing_message_sender = Arc::new(OutgoingMessageSender::new(
+        let evalops_sink = EvalopsSink::from_config(&args.config.evalops);
+        let outgoing_message_sender = Arc::new(OutgoingMessageSender::new_with_evalops(
             outgoing_tx,
             analytics_events_client.clone(),
+            evalops_sink,
         ));
 
         let (writer_tx, mut writer_rx) = mpsc::channel::<QueuedOutgoingMessage>(channel_capacity);

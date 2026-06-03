@@ -68,6 +68,7 @@ const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &[
     "profile",
     "profiles",
     "experimental_realtime_ws_base_url",
+    "evalops",
     "otel",
 ];
 

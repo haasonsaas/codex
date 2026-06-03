@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::analytics_utils::analytics_events_client_from_config;
 use crate::config_manager::ConfigManager;
+use crate::evalops::EvalopsSink;
 use crate::message_processor::MessageProcessor;
 use crate::message_processor::MessageProcessorArgs;
 use crate::outgoing_message::ConnectionId;
@@ -84,6 +85,7 @@ mod config_manager_service;
 mod connection_rpc_gate;
 mod dynamic_tools;
 mod error_code;
+mod evalops;
 mod extensions;
 mod filters;
 mod fs_watch;
@@ -792,9 +794,11 @@ pub async fn run_main_with_transport_options(
         let auth_manager = Arc::clone(&auth_manager);
         let analytics_events_client =
             analytics_events_client_from_config(Arc::clone(&auth_manager), &config);
-        let outgoing_message_sender = Arc::new(OutgoingMessageSender::new(
+        let evalops_sink = EvalopsSink::from_config(&config.evalops);
+        let outgoing_message_sender = Arc::new(OutgoingMessageSender::new_with_evalops(
             outgoing_tx,
             analytics_events_client.clone(),
+            evalops_sink,
         ));
         let initialize_notification_sender = outgoing_message_sender.clone();
         let outbound_control_tx = outbound_control_tx;

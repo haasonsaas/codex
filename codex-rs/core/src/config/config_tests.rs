@@ -35,6 +35,9 @@ use codex_config::permissions_toml::WorkspaceRootsToml;
 use codex_config::types::AppToolApproval;
 use codex_config::types::ApprovalsReviewer;
 use codex_config::types::BundledSkillsConfig;
+use codex_config::types::EvalopsConfigToml;
+use codex_config::types::EvalopsRedactionMode;
+use codex_config::types::EvalopsTraceMode;
 use codex_config::types::FeedbackConfigToml;
 use codex_config::types::HistoryPersistence;
 use codex_config::types::McpServerEnvVar;
@@ -7978,6 +7981,61 @@ async fn legacy_profile_selection_is_rejected() -> std::io::Result<()> {
             .contains("legacy `profile = \"gpt3\"` config is no longer supported"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn evalops_config_defaults_disabled() -> std::io::Result<()> {
+    let fixture = create_test_fixture()?;
+
+    let config = Config::load_from_base_config_with_overrides(
+        ConfigToml::default(),
+        ConfigOverrides {
+            cwd: Some(fixture.cwd_path()),
+            ..Default::default()
+        },
+        fixture.codex_home(),
+    )
+    .await?;
+
+    assert_eq!(config.evalops.endpoint, None);
+    assert_eq!(config.evalops.token_env, None);
+    assert_eq!(config.evalops.trace_mode, EvalopsTraceMode::None);
+    assert_eq!(config.evalops.redaction_mode, EvalopsRedactionMode::Safe);
+    Ok(())
+}
+
+#[tokio::test]
+async fn evalops_config_parses_endpoint_token_env_trace_mode_and_safe_redaction()
+-> std::io::Result<()> {
+    let fixture = create_test_fixture()?;
+    let cfg = ConfigToml {
+        evalops: Some(EvalopsConfigToml {
+            endpoint: Some("https://evalops.example/native".to_string()),
+            token_env: Some("EVALOPS_TOKEN".to_string()),
+            trace_mode: Some(EvalopsTraceMode::McpEvents),
+            redaction_mode: Some(EvalopsRedactionMode::Safe),
+        }),
+        ..Default::default()
+    };
+
+    let config = Config::load_from_base_config_with_overrides(
+        cfg,
+        ConfigOverrides {
+            cwd: Some(fixture.cwd_path()),
+            ..Default::default()
+        },
+        fixture.codex_home(),
+    )
+    .await?;
+
+    assert_eq!(
+        config.evalops.endpoint.as_deref(),
+        Some("https://evalops.example/native")
+    );
+    assert_eq!(config.evalops.token_env.as_deref(), Some("EVALOPS_TOKEN"));
+    assert_eq!(config.evalops.trace_mode, EvalopsTraceMode::McpEvents);
+    assert_eq!(config.evalops.redaction_mode, EvalopsRedactionMode::Safe);
     Ok(())
 }
 

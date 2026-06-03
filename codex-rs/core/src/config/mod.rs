@@ -1022,6 +1022,9 @@ pub struct Config {
     /// Voluntarily left as Optional because the default value might depend on the client.
     pub analytics_enabled: Option<bool>,
 
+    /// Disabled-by-default EvalOps native event sink configuration.
+    pub evalops: codex_config::types::EvalopsConfig,
+
     /// When `false`, disables feedback collection across Codex product surfaces.
     /// Defaults to `true`.
     pub feedback_enabled: bool,
@@ -3568,6 +3571,7 @@ impl Config {
             check_for_update_on_startup,
             disable_paste_burst: cfg.disable_paste_burst.unwrap_or(false),
             analytics_enabled: cfg.analytics.as_ref().and_then(|a| a.enabled),
+            evalops: cfg.evalops.map(Into::into).unwrap_or_default(),
             feedback_enabled: cfg
                 .feedback
                 .as_ref()

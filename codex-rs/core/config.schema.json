@@ -371,6 +371,9 @@
         "chatgpt_base_url": {
           "type": "string"
         },
+        "evalops": {
+          "$ref": "#/definitions/EvalopsConfigToml"
+        },
         "experimental_compact_prompt_file": {
           "$ref": "#/definitions/AbsolutePathBuf"
         },
@@ -776,6 +779,51 @@
         }
       },
       "type": "object"
+    },
+    "EvalopsConfigToml": {
+      "additionalProperties": false,
+      "description": "EvalOps native event sink settings loaded from config.toml.",
+      "properties": {
+        "endpoint": {
+          "description": "Endpoint that receives native agent events. When unset, the sink is disabled.",
+          "type": "string"
+        },
+        "redaction_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EvalopsRedactionMode"
+            }
+          ],
+          "description": "Redaction policy for event payloads. Only safe summaries are supported."
+        },
+        "token_env": {
+          "description": "Environment variable name that contains the bearer token. The value is read only at send time.",
+          "type": "string"
+        },
+        "trace_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EvalopsTraceMode"
+            }
+          ],
+          "description": "Event transport mode. Only `mcp_events` is emitted by the native sink today."
+        }
+      },
+      "type": "object"
+    },
+    "EvalopsRedactionMode": {
+      "enum": [
+        "safe"
+      ],
+      "type": "string"
+    },
+    "EvalopsTraceMode": {
+      "enum": [
+        "mcp_events",
+        "otlp",
+        "none"
+      ],
+      "type": "string"
     },
     "ExperimentalRequestUserInput": {
       "additionalProperties": false,
@@ -4461,6 +4509,14 @@
     "disable_paste_burst": {
       "description": "When true, disables burst-paste detection for typed input entirely. All characters are inserted as they are received, and no buffering or placeholder replacement will occur for fast keypress bursts.",
       "type": "boolean"
+    },
+    "evalops": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/EvalopsConfigToml"
+        }
+      ],
+      "description": "Disabled-by-default EvalOps native event sink configuration."
     },
     "experimental_compact_prompt_file": {
       "$ref": "#/definitions/AbsolutePathBuf"

@@ -193,6 +193,66 @@ pub struct AnalyticsConfigToml {
     pub enabled: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalopsTraceMode {
+    McpEvents,
+    Otlp,
+    #[default]
+    None,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalopsRedactionMode {
+    #[default]
+    Safe,
+}
+
+/// EvalOps native event sink settings loaded from config.toml.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct EvalopsConfigToml {
+    /// Endpoint that receives native agent events. When unset, the sink is disabled.
+    pub endpoint: Option<String>,
+    /// Environment variable name that contains the bearer token. The value is read only at send time.
+    pub token_env: Option<String>,
+    /// Event transport mode. Only `mcp_events` is emitted by the native sink today.
+    pub trace_mode: Option<EvalopsTraceMode>,
+    /// Redaction policy for event payloads. Only safe summaries are supported.
+    pub redaction_mode: Option<EvalopsRedactionMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct EvalopsConfig {
+    pub endpoint: Option<String>,
+    pub token_env: Option<String>,
+    pub trace_mode: EvalopsTraceMode,
+    pub redaction_mode: EvalopsRedactionMode,
+}
+
+impl Default for EvalopsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            token_env: None,
+            trace_mode: EvalopsTraceMode::None,
+            redaction_mode: EvalopsRedactionMode::Safe,
+        }
+    }
+}
+
+impl From<EvalopsConfigToml> for EvalopsConfig {
+    fn from(toml: EvalopsConfigToml) -> Self {
+        Self {
+            endpoint: toml.endpoint,
+            token_env: toml.token_env,
+            trace_mode: toml.trace_mode.unwrap_or_default(),
+            redaction_mode: toml.redaction_mode.unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FeedbackConfigToml {

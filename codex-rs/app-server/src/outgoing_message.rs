@@ -26,6 +26,7 @@ use tracing::Span;
 use tracing::warn;
 
 use crate::error_code::internal_error;
+use crate::evalops::EvalopsSink;
 use crate::server_request_error::TURN_TRANSITION_PENDING_REQUEST_ERROR_REASON;
 pub(crate) use codex_app_server_transport::ConnectionId;
 pub(crate) use codex_app_server_transport::OutgoingError;
@@ -102,6 +103,7 @@ pub(crate) struct OutgoingMessageSender {
     /// disconnect cleanup all get handled.
     request_contexts: Mutex<HashMap<ConnectionRequestId, RequestContext>>,
     analytics_events_client: AnalyticsEventsClient,
+    evalops_sink: EvalopsSink,
 }
 
 #[derive(Clone)]
@@ -211,12 +213,21 @@ impl OutgoingMessageSender {
         sender: mpsc::Sender<OutgoingEnvelope>,
         analytics_events_client: AnalyticsEventsClient,
     ) -> Self {
+        Self::new_with_evalops(sender, analytics_events_client, EvalopsSink::disabled())
+    }
+
+    pub(crate) fn new_with_evalops(
+        sender: mpsc::Sender<OutgoingEnvelope>,
+        analytics_events_client: AnalyticsEventsClient,
+        evalops_sink: EvalopsSink,
+    ) -> Self {
         Self {
             next_server_request_id: AtomicI64::new(0),
             sender,
             request_id_to_callback: Mutex::new(HashMap::new()),
             request_contexts: Mutex::new(HashMap::new()),
             analytics_events_client,
+            evalops_sink,
         }
     }
 
@@ -292,6 +303,7 @@ impl OutgoingMessageSender {
         let id = self.next_request_id();
         let outgoing_message_id = id.clone();
         let request = request.request_with_id(outgoing_message_id.clone());
+        self.evalops_sink.emit_server_request(&request);
 
         let (tx_approve, rx_approve) = oneshot::channel();
         {
@@ -557,6 +569,7 @@ impl OutgoingMessageSender {
 
     pub(crate) fn try_send_server_notification(&self, notification: ServerNotification) {
         tracing::trace!("app-server event: {notification}");
+        self.evalops_sink.emit_server_notification(&notification);
         let outgoing_message = OutgoingMessage::AppServerNotification(notification);
         if let Err(err) = self.sender.try_send(OutgoingEnvelope::Broadcast {
             message: outgoing_message,
@@ -574,6 +587,7 @@ impl OutgoingMessageSender {
             targeted_connections = connection_ids.len(),
             "app-server event: {notification}"
         );
+        self.evalops_sink.emit_server_notification(&notification);
         let outgoing_message = OutgoingMessage::AppServerNotification(notification.clone());
         if connection_ids.is_empty() {
             if let Err(err) = self
@@ -608,6 +622,7 @@ impl OutgoingMessageSender {
         notification: ServerNotification,
     ) {
         tracing::trace!("app-server event: {notification}");
+        self.evalops_sink.emit_server_notification(&notification);
         let outgoing_message = OutgoingMessage::AppServerNotification(notification.clone());
         let (write_complete_tx, write_complete_rx) = oneshot::channel();
         if let Err(err) = self

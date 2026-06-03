@@ -83,6 +83,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-tls"] }
 tokio = { workspace = true, features = [
     "io-std",
     "macros",
@@ -114,7 +115,6 @@ hmac = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 pretty_assertions = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls"] }
 rmcp = { workspace = true, default-features = false, features = [
     "elicitation",
     "server",
