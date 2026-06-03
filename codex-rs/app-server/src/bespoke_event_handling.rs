@@ -3570,7 +3570,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_token_count_event_with_response_id_only_model_usage() -> Result<()> {
+    async fn test_handle_token_count_event_with_response_id_only_correlation_metadata() -> Result<()>
+    {
         let conversation_id = ThreadId::new();
         let turn_id = "turn-response-id-only-model-usage".to_string();
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -3623,6 +3624,8 @@ mod tests {
                 assert_eq!(payload.thread_id, conversation_id.to_string());
                 assert_eq!(payload.turn_id, turn_id);
                 assert_eq!(payload.token_usage.total.total_tokens, 21);
+                // Response id ties local token usage to a model response only; it is
+                // not provider billing or cost proof.
                 assert_eq!(
                     payload.token_usage.model_usage.as_ref().map(|metadata| (
                         metadata.response_id.as_str(),
