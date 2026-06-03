@@ -1458,6 +1458,11 @@ mod tests {
         ips: Vec<IpAddr>,
     }
 
+    struct CountingEvalopsResolver {
+        ips: Vec<IpAddr>,
+        resolves: Arc<AtomicUsize>,
+    }
+
     struct MockSend {
         endpoint: String,
         token: String,
@@ -1488,6 +1493,18 @@ mod tests {
             _host: &str,
             _port: u16,
         ) -> Result<Vec<IpAddr>, EvalopsEndpointError> {
+            Ok(self.ips.clone())
+        }
+    }
+
+    #[async_trait]
+    impl EvalopsEndpointResolver for CountingEvalopsResolver {
+        async fn resolve_endpoint_ips(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Vec<IpAddr>, EvalopsEndpointError> {
+            self.resolves.fetch_add(1, Ordering::SeqCst);
             Ok(self.ips.clone())
         }
     }
@@ -1563,13 +1580,35 @@ mod tests {
     #[tokio::test]
     async fn evalops_disabled_config_means_no_send_zero_native_coverage() {
         let sender = Arc::new(MockEvalopsSender::default());
-        let sink = sink_with_mock(EvalopsConfig::default(), Arc::clone(&sender), |_| {
-            Some("secret-token".to_string())
-        });
+        let endpoint_resolves = Arc::new(AtomicUsize::new(0));
+        let env_reads = Arc::new(AtomicUsize::new(0));
+        let env_reads_for_sink = Arc::clone(&env_reads);
+        let sink = sink_with_mock_resolver(
+            EvalopsConfig::default(),
+            Arc::clone(&sender),
+            Arc::new(CountingEvalopsResolver {
+                ips: vec!["93.184.216.34".parse().expect("public test ip")],
+                resolves: Arc::clone(&endpoint_resolves),
+            }),
+            move |_| {
+                env_reads_for_sink.fetch_add(1, Ordering::SeqCst);
+                Some("secret-token".to_string())
+            },
+        );
 
         let result = sink.emit(sample_event()).await;
 
         assert_eq!(result, EvalopsEmitResult::Disabled);
+        assert_eq!(
+            endpoint_resolves.load(Ordering::SeqCst),
+            0,
+            "disabled [evalops] must not resolve or validate a sink endpoint"
+        );
+        assert_eq!(
+            env_reads.load(Ordering::SeqCst),
+            0,
+            "disabled [evalops] must not dereference token_env"
+        );
         assert!(
             sender.sends.lock().expect("mock sends lock").is_empty(),
             "disabled [evalops] is unmonitored/zero coverage, not a successful clean signal"
@@ -2001,6 +2040,143 @@ mod tests {
         assert!(!payload.contains("RAW_QUERY"));
         assert!(!payload.contains("RAW_OUTPUT"));
         assert!(!payload.contains("RAW_TOOL_ARG"));
+    }
+
+    #[tokio::test]
+    async fn evalops_emitted_envelope_hydrates_security_decision_packet_and_receipt_safely() {
+        let approval = native_event_from_server_request(
+            &configured_evalops(),
+            &ServerRequestPayload::CommandExecutionRequestApproval(
+                CommandExecutionRequestApprovalParams {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    item_id: "item-approval".to_string(),
+                    started_at_ms: 100,
+                    approval_id: None,
+                    reason: Some("RAW_REASON".to_string()),
+                    network_approval_context: None,
+                    command: Some("echo RAW_COMMAND".to_string()),
+                    cwd: None,
+                    command_actions: Some(vec![CommandAction::Unknown {
+                        command: "echo RAW_COMMAND".to_string(),
+                    }]),
+                    additional_permissions: None,
+                    proposed_execpolicy_amendment: None,
+                    proposed_network_policy_amendments: None,
+                    available_decisions: None,
+                },
+            )
+            .request_with_id(RequestId::Integer(9)),
+        )
+        .expect("approval event for receipt proof");
+        let sender = Arc::new(MockEvalopsSender::default());
+        let sink = sink_with_mock(configured_evalops(), Arc::clone(&sender), |name| {
+            (name == "EVALOPS_TOKEN").then(|| "SECRET_TOKEN_VALUE".to_string())
+        });
+
+        let result = sink.emit(approval).await;
+
+        assert_eq!(result, EvalopsEmitResult::Sent);
+        let sends = sender.sends.lock().expect("mock sends lock");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].endpoint, "https://evalops.example/native");
+        assert_eq!(sends[0].token, "SECRET_TOKEN_VALUE");
+        let event = &sends[0].event;
+
+        assert_eq!(event.schema_version, "agent_workforce_native_event.v1");
+        assert_eq!(event.event_type, "approval.requested");
+        assert!(!event.envelope_id.is_empty());
+        assert_eq!(event.emitter.emitter, "openai/codex");
+        assert_eq!(event.emitter.component, "codex.app_server");
+        assert_eq!(event.source_authority.declared_authority, "native_observed");
+        assert!(!event.source_authority.provenance_verified);
+        assert_eq!(event.tenant.organization_id, "unknown");
+        assert_eq!(event.associated_human.subject, "unknown");
+        assert_eq!(event.run.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(event.run.turn_id.as_deref(), Some("turn-1"));
+
+        assert_eq!(event.action.tool_call_id.as_deref(), Some("item-approval"));
+        assert_eq!(event.action.action_kind, "approval");
+        assert_eq!(
+            event.action.action_intent.normalized,
+            "approval_request.command_execution"
+        );
+        assert_eq!(event.action.action_intent.proof_status, "partial");
+        assert_eq!(event.action.action_intent.confidence, "low");
+        assert_eq!(event.action.action_intent.raw_payload, "omitted");
+        assert!(event.action.safe_args_hash.starts_with("sha256:"));
+        assert_eq!(
+            event.action.safe_args_summary["action_intent"]["primitive"],
+            "ActionIntent"
+        );
+        assert_eq!(
+            event.action.safe_args_summary["redaction"]["env_values"],
+            "omitted"
+        );
+        assert_eq!(
+            event.action.safe_args_summary["redaction"]["bearer_tokens"],
+            "omitted"
+        );
+
+        let policy = event.policy.as_ref().expect("approval policy projection");
+        assert_eq!(policy.decision, "require_approval");
+        assert_eq!(policy.risk, "unknown");
+        assert_eq!(
+            policy.policy_decision_ref.as_deref(),
+            Some("codex.app_server.approval_request:9")
+        );
+        assert_eq!(
+            policy.approval_ref.as_deref(),
+            Some("codex.app_server.approval:9")
+        );
+
+        assert_eq!(event.credential_assumption.credential_subject, "unknown");
+        assert_eq!(event.credential_assumption.proof_status, "missing");
+        assert!(!event.credential_assumption.provenance_verified);
+        assert_eq!(
+            event.action.safe_args_summary["correlation"]["cost_proof"],
+            "missing_provider_meter_reconciliation"
+        );
+        assert_eq!(
+            event.action.safe_args_summary["correlation"]["response_id_semantics"],
+            "correlation_only"
+        );
+
+        assert_eq!(event.evidence.refs.len(), 1);
+        assert_eq!(event.evidence.refs[0].kind, "native_event");
+        assert_eq!(
+            event.evidence.refs[0].ref_value,
+            event.evidence.source_event_ref
+        );
+        assert!(
+            event
+                .timeline_correlation
+                .source_event_ref
+                .contains("safe_args_hash=sha256:")
+        );
+        assert!(event.evidence.source_event_ref.contains("safe_ref_count=1"));
+        assert!(
+            event
+                .evidence
+                .missing_evidence
+                .iter()
+                .any(|missing| missing.code == "credential_assumption.unproven")
+        );
+        assert!(
+            event
+                .evidence
+                .missing_evidence
+                .iter()
+                .any(|missing| missing.code == "source_authority.platform_join_missing")
+        );
+
+        let payload = serde_json::to_string(event).expect("serialize emitted receipt proof");
+        assert!(!payload.contains("RAW_REASON"));
+        assert!(!payload.contains("RAW_COMMAND"));
+        assert!(!payload.contains("SECRET_TOKEN_VALUE"));
+        assert!(!payload.contains("EVALOPS_TOKEN"));
+        assert!(!payload.contains("meter_usage_ref"));
+        assert!(!payload.contains("total_cost_usd"));
     }
 
     #[test]
