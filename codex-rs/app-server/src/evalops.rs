@@ -339,6 +339,7 @@ pub(crate) struct NativeAction {
     pub(crate) sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_call_id: Option<String>,
+    pub(crate) action_intent: NativeActionIntent,
     pub(crate) action_kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_name: Option<String>,
@@ -349,6 +350,17 @@ pub(crate) struct NativeAction {
     pub(crate) safe_args_summary: Value,
     pub(crate) safe_args_hash: String,
     pub(crate) status: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct NativeActionIntent {
+    pub(crate) primitive: &'static str,
+    pub(crate) normalized: &'static str,
+    pub(crate) proof_status: &'static str,
+    pub(crate) confidence: &'static str,
+    pub(crate) source: &'static str,
+    pub(crate) raw_payload: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -790,12 +802,14 @@ fn base_event(
     let observed_at = now_rfc3339();
     let action_summary = action.unwrap_or_else(|| default_action_summary(event_type));
     let mutation = mutation_classification(&action_summary);
+    let action_intent = action_intent(event_type, &action_summary, mutation);
     let native_action_correlation_id = native_action_correlation_id(&correlation, event_type);
     let safe_args_summary = safe_args_summary(
         config,
         &correlation,
         &action_summary,
         mutation,
+        action_intent,
         model_usage.as_ref(),
     );
     let safe_args_hash = safe_hash(&safe_args_summary);
@@ -847,6 +861,7 @@ fn base_event(
                 .as_deref()
                 .and_then(|id| id.parse::<u64>().ok()),
             tool_call_id: correlation.item_id.clone(),
+            action_intent,
             action_kind: action_kind(&action_summary),
             tool_name: action_summary.name.clone(),
             mutates_resource: mutation.mutates_resource,
@@ -929,6 +944,7 @@ fn safe_args_summary(
     correlation: &NativeCorrelation,
     action: &NativeActionSummary,
     mutation: MutationClassification,
+    action_intent: NativeActionIntent,
     model_usage: Option<&NativeModelUsage>,
 ) -> Value {
     json!({
@@ -938,6 +954,7 @@ fn safe_args_summary(
         "duration_ms": action.duration_ms,
         "counts": &action.counts,
         "mutation_classification": mutation_classification_value(mutation),
+        "action_intent": action_intent_value(action_intent),
         "trace_mode": config.trace_mode,
         "redaction": redaction_summary(config.redaction_mode),
         "correlation": {
@@ -980,6 +997,84 @@ fn redaction_summary(mode: EvalopsRedactionMode) -> Value {
         "credential_values": "omitted",
         "env_values": "omitted",
         "bearer_tokens": "omitted",
+    })
+}
+
+fn action_intent(
+    event_type: &str,
+    action: &NativeActionSummary,
+    mutation: MutationClassification,
+) -> NativeActionIntent {
+    let normalized = normalized_action_intent(event_type, action, mutation);
+    let confidence = if normalized == "unknown" || mutation.coverage == "partial" {
+        "low"
+    } else if mutation.coverage == "heuristic" {
+        "medium"
+    } else {
+        "high"
+    };
+    let proof_status = if normalized == "unknown" || mutation.coverage == "partial" {
+        "partial"
+    } else {
+        "normalized_from_safe_metadata"
+    };
+
+    NativeActionIntent {
+        primitive: "ActionIntent",
+        normalized,
+        proof_status,
+        confidence,
+        source: "codex_app_server_safe_event_metadata",
+        raw_payload: "omitted",
+    }
+}
+
+fn normalized_action_intent(
+    event_type: &str,
+    action: &NativeActionSummary,
+    mutation: MutationClassification,
+) -> &'static str {
+    if event_type == "approval.requested" {
+        return match action.name.as_deref() {
+            Some("command_execution") => "approval_request.command_execution",
+            Some("file_change") => "approval_request.file_change",
+            Some("permissions") => "approval_request.permissions",
+            _ => "approval_request.unknown",
+        };
+    }
+    if action.kind == "model_usage" {
+        return "model_usage.observe_usage";
+    }
+    if action.name.as_deref() == Some("apply_patch") {
+        return "file_change.apply_patch";
+    }
+    if action
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("command_execution."))
+    {
+        return if mutation.mutates_resource == Some(false) {
+            "command_execution.read_only"
+        } else {
+            "command_execution.unknown_effect"
+        };
+    }
+    match action.name.as_deref() {
+        Some(name) if name.starts_with("mcp.") => "tool_call.mcp",
+        Some(name) if name.starts_with("dynamic.") => "tool_call.dynamic",
+        Some(name) if name.starts_with("collab_agent.") => "agent_delegation.collab_agent",
+        _ => "unknown",
+    }
+}
+
+fn action_intent_value(intent: NativeActionIntent) -> Value {
+    json!({
+        "primitive": intent.primitive,
+        "normalized": intent.normalized,
+        "proof_status": intent.proof_status,
+        "confidence": intent.confidence,
+        "source": intent.source,
+        "raw_payload": intent.raw_payload,
     })
 }
 
@@ -1780,6 +1875,130 @@ mod tests {
         ])
         .expect("serialize classified events");
         assert!(!payload.contains("RAW_COMMAND"));
+        assert!(!payload.contains("RAW_OUTPUT"));
+        assert!(!payload.contains("RAW_TOOL_ARG"));
+    }
+
+    #[test]
+    fn evalops_action_intent_normalizes_for_security_decision_packet_without_raw_payloads() {
+        let approval = native_event_from_server_request(
+            &configured_evalops(),
+            &ServerRequestPayload::CommandExecutionRequestApproval(
+                CommandExecutionRequestApprovalParams {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    item_id: "item-approval".to_string(),
+                    started_at_ms: 100,
+                    approval_id: None,
+                    reason: Some("RAW_REASON".to_string()),
+                    network_approval_context: None,
+                    command: Some("echo RAW_COMMAND".to_string()),
+                    cwd: None,
+                    command_actions: Some(vec![CommandAction::Unknown {
+                        command: "echo RAW_COMMAND".to_string(),
+                    }]),
+                    additional_permissions: None,
+                    proposed_execpolicy_amendment: None,
+                    proposed_network_policy_amendments: None,
+                    available_decisions: None,
+                },
+            )
+            .request_with_id(RequestId::Integer(8)),
+        )
+        .expect("approval intent event");
+        let read_only_command = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 210,
+                    item: ThreadItem::CommandExecution {
+                        id: "item-read".to_string(),
+                        command: "rg RAW_COMMAND".to_string(),
+                        cwd: codex_utils_absolute_path::AbsolutePathBuf::try_from("/tmp").unwrap(),
+                        process_id: None,
+                        source: CommandExecutionSource::Agent,
+                        status: CommandExecutionStatus::Completed,
+                        command_actions: vec![CommandAction::Search {
+                            command: "rg RAW_COMMAND".to_string(),
+                            query: Some("RAW_QUERY".to_string()),
+                            path: Some("/tmp".to_string()),
+                        }],
+                        aggregated_output: Some("RAW_OUTPUT".to_string()),
+                        exit_code: Some(0),
+                        duration_ms: Some(10),
+                    },
+                },
+            ),
+        )
+        .expect("read-only intent event");
+        let mcp_lookup = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    completed_at_ms: 211,
+                    item: ThreadItem::McpToolCall {
+                        id: "item-mcp".to_string(),
+                        server: "github".to_string(),
+                        tool: "get_issue".to_string(),
+                        status: McpToolCallStatus::Completed,
+                        arguments: json!({"issue": "RAW_TOOL_ARG"}),
+                        mcp_app_resource_uri: None,
+                        plugin_id: None,
+                        result: None,
+                        error: None,
+                        duration_ms: Some(12),
+                    },
+                },
+            ),
+        )
+        .expect("mcp intent event");
+        let usage = native_event_from_server_notification(
+            &configured_evalops(),
+            &ServerNotification::ThreadTokenUsageUpdated(ThreadTokenUsageUpdatedNotification {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                token_usage: ThreadTokenUsage {
+                    total: token_usage_breakdown(21),
+                    last: token_usage_breakdown(8),
+                    model_context_window: Some(4096),
+                    model_usage: None,
+                },
+            }),
+        )
+        .expect("usage intent event");
+
+        assert_eq!(approval.action.action_intent.primitive, "ActionIntent");
+        assert_eq!(
+            approval.action.action_intent.normalized,
+            "approval_request.command_execution"
+        );
+        assert_eq!(approval.action.action_intent.raw_payload, "omitted");
+        assert_eq!(
+            read_only_command.action.action_intent.normalized,
+            "command_execution.read_only"
+        );
+        assert_eq!(read_only_command.action.action_intent.confidence, "high");
+        assert_eq!(mcp_lookup.action.action_intent.normalized, "tool_call.mcp");
+        assert_eq!(mcp_lookup.action.action_intent.confidence, "medium");
+        assert_eq!(
+            usage.action.action_intent.normalized,
+            "model_usage.observe_usage"
+        );
+        assert_eq!(
+            usage.action.safe_args_summary["action_intent"]["normalized"],
+            "model_usage.observe_usage"
+        );
+
+        let payload = serde_json::to_string(&vec![approval, read_only_command, mcp_lookup, usage])
+            .expect("serialize action intent events");
+        assert!(payload.contains("\"primitive\":\"ActionIntent\""));
+        assert!(!payload.contains("RAW_REASON"));
+        assert!(!payload.contains("RAW_COMMAND"));
+        assert!(!payload.contains("RAW_QUERY"));
         assert!(!payload.contains("RAW_OUTPUT"));
         assert!(!payload.contains("RAW_TOOL_ARG"));
     }
