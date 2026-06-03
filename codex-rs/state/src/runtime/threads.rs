@@ -1854,6 +1854,7 @@ mod tests {
                     model_context_window: None,
                 }),
                 rate_limits: None,
+                model_usage: None,
             },
         ))];
         let override_updated_at =

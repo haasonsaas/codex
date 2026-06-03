@@ -92,6 +92,7 @@ use codex_protocol::protocol::AgentReasoningSectionBreakEvent;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ModelUsageMetadata;
 use codex_protocol::protocol::PlanDeltaEvent;
 use codex_protocol::protocol::ReasoningContentDeltaEvent;
 use codex_protocol::protocol::ReasoningRawContentDeltaEvent;
@@ -1791,6 +1792,7 @@ async fn try_run_sampling_request(
         .instrument(trace_span!("stream_request"))
         .or_cancel(&cancellation_token)
         .await??;
+    let upstream_request_id = stream.upstream_request_id.clone();
     let mut in_flight: FuturesOrdered<BoxFuture<'static, CodexResult<ResponseInputItem>>> =
         FuturesOrdered::new();
     let mut needs_follow_up = false;
@@ -1811,6 +1813,7 @@ async fn try_run_sampling_request(
     let mut active_item_is_streaming_to_client = false;
     let receiving_span = trace_span!("receiving_stream");
     let mut completed_response_id: Option<String> = None;
+    let mut completed_model_usage: Option<ModelUsageMetadata> = None;
     let outcome: CodexResult<SamplingRequestResult> = loop {
         let handle_responses = trace_span!(
             parent: &receiving_span,
@@ -2072,6 +2075,13 @@ async fn try_run_sampling_request(
                 if let Some(false) = end_turn {
                     needs_follow_up = true;
                 }
+                completed_model_usage =
+                    upstream_request_id
+                        .clone()
+                        .map(|request_id| ModelUsageMetadata {
+                            response_id: response_id.clone(),
+                            request_id: Some(request_id),
+                        });
                 completed_response_id = Some(response_id);
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
@@ -2212,7 +2222,8 @@ async fn try_run_sampling_request(
         // counts only after pending tools resolve so clients do not see progress events while the
         // turn is waiting on the user. This also needs to happen before returning cancellation so
         // token usage already recorded from the completed response is still persisted.
-        sess.send_token_count_event(&turn_context).await;
+        sess.send_token_count_event_with_model_usage(&turn_context, completed_model_usage.take())
+            .await;
     }
 
     if cancellation_token.is_cancelled() {

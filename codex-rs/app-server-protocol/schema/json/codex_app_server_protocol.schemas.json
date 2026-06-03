@@ -3786,8 +3786,8 @@
         "environmentId": {
           "default": null,
           "type": [
-            "null",
-            "string"
+            "string",
+            "null"
           ]
         },
         "itemId": {
@@ -17060,6 +17060,23 @@
         "title": "ThreadMetadataUpdateResponse",
         "type": "object"
       },
+      "ThreadModelUsageMetadata": {
+        "properties": {
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "responseId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "responseId"
+        ],
+        "type": "object"
+      },
       "ThreadNameUpdatedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -18098,6 +18115,16 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "modelUsage": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadModelUsageMetadata"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "total": {

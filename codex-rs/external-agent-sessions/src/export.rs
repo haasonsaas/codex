@@ -167,6 +167,7 @@ fn token_count_item(response_items: &[ResponseItem]) -> RolloutItem {
             model_context_window: None,
         }),
         rate_limits: None,
+        model_usage: None,
     }))
 }
 

@@ -1578,8 +1578,16 @@ async fn handle_token_count_event(
     token_count_event: TokenCountEvent,
     outgoing: &ThreadScopedOutgoingMessageSender,
 ) {
-    let TokenCountEvent { info, rate_limits } = token_count_event;
+    let TokenCountEvent {
+        info,
+        rate_limits,
+        model_usage,
+    } = token_count_event;
     if let Some(token_usage) = info.map(ThreadTokenUsage::from) {
+        let token_usage = ThreadTokenUsage {
+            model_usage: model_usage.map(Into::into),
+            ..token_usage
+        };
         let notification = ThreadTokenUsageUpdatedNotification {
             thread_id: conversation_id.to_string(),
             turn_id,
@@ -3502,6 +3510,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_handle_token_count_event_without_model_usage_metadata() -> Result<()> {
+        let conversation_id = ThreadId::new();
+        let turn_id = "turn-without-model-usage".to_string();
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing,
+            vec![ConnectionId(1)],
+            ThreadId::new(),
+        );
+
+        handle_token_count_event(
+            conversation_id,
+            turn_id.clone(),
+            TokenCountEvent {
+                info: Some(TokenUsageInfo {
+                    total_token_usage: TokenUsage {
+                        input_tokens: 11,
+                        cached_input_tokens: 2,
+                        output_tokens: 7,
+                        reasoning_output_tokens: 3,
+                        total_tokens: 21,
+                    },
+                    last_token_usage: TokenUsage {
+                        input_tokens: 11,
+                        cached_input_tokens: 2,
+                        output_tokens: 7,
+                        reasoning_output_tokens: 3,
+                        total_tokens: 21,
+                    },
+                    model_context_window: Some(4096),
+                }),
+                rate_limits: None,
+                model_usage: None,
+            },
+            &outgoing,
+        )
+        .await;
+
+        let message = recv_broadcast_message(&mut rx).await?;
+        match message {
+            OutgoingMessage::AppServerNotification(
+                ServerNotification::ThreadTokenUsageUpdated(payload),
+            ) => {
+                assert_eq!(payload.thread_id, conversation_id.to_string());
+                assert_eq!(payload.turn_id, turn_id);
+                assert_eq!(payload.token_usage.total.total_tokens, 21);
+                assert_eq!(payload.token_usage.model_usage, None);
+            }
+            other => bail!("unexpected notification: {other:?}"),
+        }
+
+        assert!(rx.try_recv().is_err(), "no extra messages expected");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_handle_token_count_event_emits_usage_and_rate_limits() -> Result<()> {
         let conversation_id = ThreadId::new();
         let turn_id = "turn-123".to_string();
@@ -3558,6 +3626,10 @@ mod tests {
             TokenCountEvent {
                 info: Some(info),
                 rate_limits: Some(rate_limits),
+                model_usage: Some(codex_protocol::protocol::ModelUsageMetadata {
+                    response_id: "resp_123".to_string(),
+                    request_id: Some("req_123".to_string()),
+                }),
             },
             &outgoing,
         )
@@ -3575,6 +3647,13 @@ mod tests {
                 assert_eq!(usage.total.cached_input_tokens, 25);
                 assert_eq!(usage.last.output_tokens, 7);
                 assert_eq!(usage.model_context_window, Some(4096));
+                assert_eq!(
+                    usage.model_usage.as_ref().map(|metadata| (
+                        metadata.response_id.as_str(),
+                        metadata.request_id.as_deref(),
+                    )),
+                    Some(("resp_123", Some("req_123")))
+                );
             }
             other => bail!("unexpected notification: {other:?}"),
         }
@@ -3615,6 +3694,7 @@ mod tests {
             TokenCountEvent {
                 info: None,
                 rate_limits: None,
+                model_usage: None,
             },
             &outgoing,
         )

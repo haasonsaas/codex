@@ -2488,6 +2488,7 @@ async fn token_count_includes_rate_limits_snapshot() {
 
     let response = ResponseTemplate::new(200)
         .insert_header("content-type", "text/event-stream")
+        .insert_header("x-request-id", "req_rate")
         .insert_header("x-codex-primary-used-percent", "12.5")
         .insert_header("x-codex-secondary-used-percent", "40.0")
         .insert_header("x-codex-primary-window-minutes", "10")
@@ -2583,6 +2584,10 @@ async fn token_count_includes_rate_limits_snapshot() {
                 "individual_limit": null,
                 "plan_type": null,
                 "rate_limit_reached_type": null
+            },
+            "model_usage": {
+                "response_id": "resp_rate",
+                "request_id": "req_rate"
             }
         })
     );
@@ -2606,6 +2611,66 @@ async fn token_count_includes_rate_limits_snapshot() {
             .as_ref()
             .and_then(|window| window.resets_at),
         Some(1704069000)
+    );
+    let model_usage = final_payload
+        .model_usage
+        .expect("model usage metadata should include provider correlation ids");
+    assert_eq!(model_usage.response_id, "resp_rate");
+    assert_eq!(model_usage.request_id.as_deref(), Some("req_rate"));
+
+    wait_for_event(&codex, |msg| matches!(msg, EventMsg::TurnComplete(_))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_count_omits_model_usage_without_upstream_request_id() {
+    skip_if_no_network!();
+    let server = MockServer::start().await;
+
+    mount_sse_once(
+        &server,
+        sse(vec![ev_completed_with_tokens(
+            "resp_without_request_id",
+            /*total_tokens*/ 42,
+        )]),
+    )
+    .await;
+
+    let mut builder = test_codex().with_auth(CodexAuth::from_api_key("Test API Key"));
+    let codex = builder
+        .build(&server)
+        .await
+        .expect("create conversation")
+        .codex;
+
+    codex
+        .submit(Op::UserInput {
+            environments: None,
+            items: vec![UserInput::Text {
+                text: "hello".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    let token_event = wait_for_event(
+        &codex,
+        |msg| matches!(msg, EventMsg::TokenCount(ev) if ev.info.is_some()),
+    )
+    .await;
+    let EventMsg::TokenCount(payload) = token_event else {
+        unreachable!();
+    };
+
+    assert_eq!(payload.model_usage, None);
+    let payload_json = serde_json::to_value(&payload).unwrap();
+    assert!(
+        payload_json.get("model_usage").is_none(),
+        "model usage metadata should be omitted when the upstream request id is absent"
     );
 
     wait_for_event(&codex, |msg| matches!(msg, EventMsg::TurnComplete(_))).await;
